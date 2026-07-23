@@ -33,29 +33,54 @@ async function runSync(queryClient: ReturnType<typeof useQueryClient>) {
     }
 
     for (const session of state.pendingWorkoutSessions) {
+      const { local_id } = session;
       try {
-        const { local_id, pending_sets, ...sessionData } = session;
-        const created = await api.createWorkoutSession(
-          sessionData as Parameters<typeof api.createWorkoutSession>[0]
-        );
-        for (const set of pending_sets) {
-          await api.logWorkoutSet({ ...set, session_id: created.id });
+        const {
+          pending_sets,
+          share_to_feed,
+          server_session_id,
+          sets_logged,
+          feed_published,
+          // eslint-disable-next-line @typescript-eslint/no-unused-vars
+          local_id: _localId,
+          ...sessionData
+        } = session;
+
+        // 1. Create the session exactly once. A retry after a partial failure
+        //    resumes with the id from the first attempt instead of duplicating.
+        let sessionId = server_session_id;
+        if (!sessionId) {
+          const created = await api.createWorkoutSession(
+            sessionData as Parameters<typeof api.createWorkoutSession>[0]
+          );
+          sessionId = created.id;
+          state.updatePendingWorkoutSession(local_id, { server_session_id: sessionId });
         }
-        if (sessionData.completed_at && session.share_to_feed) {
+
+        // 2. Log sets, resuming after the last one already persisted.
+        for (let i = sets_logged ?? 0; i < pending_sets.length; i++) {
+          await api.logWorkoutSet({ ...pending_sets[i], session_id: sessionId });
+          state.updatePendingWorkoutSession(local_id, { sets_logged: i + 1 });
+        }
+
+        // 3. Publish the feed item at most once.
+        if (sessionData.completed_at && share_to_feed && !feed_published) {
           await api.publishActivityFeedItem(
             "workout_completed",
-            created.id,
+            sessionId,
             {
               workout_name: sessionData.name,
               duration_seconds: sessionData.duration_seconds ?? 0,
             }
           );
+          state.updatePendingWorkoutSession(local_id, { feed_published: true });
         }
+
         state.clearPendingWorkoutSession(local_id);
         queryClient.invalidateQueries({ queryKey: ["workout-sessions"] });
         queryClient.invalidateQueries({ queryKey: ["feed"] });
       } catch (error) {
-        captureError(error, { scope: "offline-sync-workout", local_id: session.local_id });
+        captureError(error, { scope: "offline-sync-workout", local_id });
       }
     }
   } finally {

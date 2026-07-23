@@ -15,6 +15,7 @@ import DraggableFlatList, { ScaleDecorator, type RenderItemParams } from "react-
 import { Ionicons } from "@expo/vector-icons";
 import { router, useLocalSearchParams } from "expo-router";
 import { useWorkoutStore, makeSetId, type ActiveExerciseBlock } from "@/stores/workoutStore";
+import { captureError } from "@/lib/errorReporting";
 import {
   useCreateWorkoutSession,
   useCompleteWorkoutSession,
@@ -85,6 +86,7 @@ function buildExerciseBlocks(
           rpe: null,
           is_warmup: false,
           completed: false,
+          synced: false,
         };
       });
 
@@ -94,20 +96,21 @@ function buildExerciseBlocks(
 
 export default function WorkoutSessionScreen() {
   const { templateId } = useLocalSearchParams<{ templateId?: string }>();
-  const {
-    activeSession,
-    activeExercises,
-    startedAt,
-    startSession,
-    addExercise,
-    removeExercise,
-    completeSet,
-    updateSet,
-    addSet,
-    removeSet,
-    reorderExercises,
-    endSession,
-  } = useWorkoutStore();
+  // Slice selectors (not the whole store) so live set edits don't re-render on
+  // unrelated store changes, and vice-versa. Actions are stable references.
+  const activeSession = useWorkoutStore((s) => s.activeSession);
+  const activeExercises = useWorkoutStore((s) => s.activeExercises);
+  const startedAt = useWorkoutStore((s) => s.startedAt);
+  const startSession = useWorkoutStore((s) => s.startSession);
+  const addExercise = useWorkoutStore((s) => s.addExercise);
+  const removeExercise = useWorkoutStore((s) => s.removeExercise);
+  const completeSet = useWorkoutStore((s) => s.completeSet);
+  const setSetSynced = useWorkoutStore((s) => s.setSetSynced);
+  const updateSet = useWorkoutStore((s) => s.updateSet);
+  const addSet = useWorkoutStore((s) => s.addSet);
+  const removeSet = useWorkoutStore((s) => s.removeSet);
+  const reorderExercises = useWorkoutStore((s) => s.reorderExercises);
+  const endSession = useWorkoutStore((s) => s.endSession);
 
   const refreshKeys = useMemo(
     () => [["workout-templates"], ["exercises"], ["workout-sessions"]] as const,
@@ -295,6 +298,28 @@ export default function WorkoutSessionScreen() {
             : "Your workout will sync automatically when you're back online."
         );
       } else {
+        // Reconcile any completed sets that never confirmed server-side during
+        // the workout (live-log blips): re-log only the unsynced ones, so we
+        // neither lose a set nor duplicate one that already persisted.
+        const unsyncedSets = activeExercises.flatMap((block) =>
+          block.sets
+            .filter((set) => set.completed && !set.synced)
+            .map((set) => ({
+              exercise_id: block.exercise.id,
+              set_number: set.setNumber,
+              reps: set.reps,
+              weight_kg: set.weight_kg,
+              duration_seconds: null,
+              distance_meters: null,
+              rpe: set.rpe,
+              is_warmup: set.is_warmup,
+              completed_at: completedAt,
+            }))
+        );
+        for (const set of unsyncedSets) {
+          await logSet.mutateAsync({ session_id: activeSession.id, ...set });
+        }
+
         await completeSession.mutateAsync({
           sessionId: activeSession.id,
           updates: {
@@ -337,23 +362,31 @@ export default function WorkoutSessionScreen() {
     if (!activeSession) return;
 
     const exercise = activeExercises[exerciseIdx].exercise;
-    completeSet(exerciseIdx, setIdx, { reps, weight_kg, completed: true });
+    completeSet(exerciseIdx, setIdx, { reps, weight_kg });
 
     const online = await isOnline();
+    // Offline or local session: sets are logged in bulk at Finish (stays unsynced).
     if (!online || activeSession.id.startsWith("local_")) return;
 
-    await logSet.mutateAsync({
-      session_id: activeSession.id,
-      exercise_id: exercise.id,
-      set_number: setIdx + 1,
-      reps,
-      weight_kg,
-      duration_seconds: null,
-      distance_meters: null,
-      rpe: null,
-      is_warmup: false,
-      completed_at: new Date().toISOString(),
-    });
+    try {
+      await logSet.mutateAsync({
+        session_id: activeSession.id,
+        exercise_id: exercise.id,
+        set_number: setIdx + 1,
+        reps,
+        weight_kg,
+        duration_seconds: null,
+        distance_meters: null,
+        rpe: null,
+        is_warmup: false,
+        completed_at: new Date().toISOString(),
+      });
+      setSetSynced(exerciseIdx, setIdx, true);
+    } catch (err) {
+      // Don't crash the tap or drop the set: leave it unsynced and let
+      // confirmFinish re-log it, so a transient blip can't lose it silently.
+      captureError(err, { scope: "live-set-log", sessionId: activeSession.id });
+    }
   }
 
   // Persist an edited value without marking the set complete — keeps fields editable.
@@ -557,6 +590,19 @@ function SetRow({
   // Persist edits to the store on blur so nothing is discarded, even without pressing Done.
   const commit = () => onCommit(parseInt(reps) || 0, parseFloat(weight) || 0);
 
+  // Guard against a double-tap logging the set twice: `completed` disables the
+  // button after the first render, and the ref blocks a same-frame second tap
+  // before that re-render lands.
+  const completingRef = useRef(false);
+  const handleComplete = () => {
+    if (completed || completingRef.current) return;
+    completingRef.current = true;
+    onComplete(parseInt(reps) || 0, parseFloat(weight) || 0);
+    setTimeout(() => {
+      completingRef.current = false;
+    }, 1000);
+  };
+
   return (
     <View
       className={`flex-row gap-2 items-center py-2 rounded-lg mb-1 px-1 ${
@@ -587,10 +633,11 @@ function SetRow({
         onEndEditing={commit}
       />
       <TouchableOpacity
+        disabled={completed}
         className={`w-16 py-2 rounded-lg items-center ${
           completed ? "bg-green-500/30" : "bg-brand-500"
         }`}
-        onPress={() => onComplete(parseInt(reps) || 0, parseFloat(weight) || 0)}
+        onPress={handleComplete}
       >
         <Text className={`text-sm font-semibold ${completed ? "text-green-400" : "text-white"}`}>
           {completed ? "✓" : "Done"}

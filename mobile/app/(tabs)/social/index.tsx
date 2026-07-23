@@ -1,4 +1,4 @@
-import { useState, useMemo, type ReactNode } from "react";
+import { useState, useMemo, useCallback, memo, type ReactNode } from "react";
 import {
   View,
   Text,
@@ -77,7 +77,7 @@ function UserCard({
   );
 }
 
-function FeedCard({ item }: { item: ActivityFeedItem }) {
+const FeedCard = memo(function FeedCard({ item }: { item: ActivityFeedItem }) {
   const queryClient = useQueryClient();
   const currentUserId = useAuthStore((s) => s.session?.user?.id);
   const isOwnPost = item.user_id === currentUserId;
@@ -188,7 +188,7 @@ function FeedCard({ item }: { item: ActivityFeedItem }) {
       </View>
     </View>
   );
-}
+});
 
 function PeopleTab() {
   const [query, setQuery] = useState("");
@@ -546,6 +546,11 @@ export default function SocialScreen() {
 
   const pendingCount = requests.length;
 
+  const renderFeedItem = useCallback(
+    ({ item }: { item: ActivityFeedItem }) => <FeedCard item={item} />,
+    []
+  );
+
   return (
     <TabSafeArea>
       <View className="px-5 pt-4 pb-3">
@@ -576,16 +581,24 @@ export default function SocialScreen() {
 
       {tab === "people" ? (
         <PeopleTab />
-      ) : (
+      ) : feedLoading && feed.length === 0 ? (
         <ScrollView
           className="flex-1 px-5"
           contentContainerStyle={{ paddingBottom: tabBarPadding }}
-          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
           showsVerticalScrollIndicator={false}
         >
-          {feedLoading && feed.length === 0 ? (
-            <SocialFeedSkeleton />
-          ) : feed.length === 0 ? (
+          <SocialFeedSkeleton />
+        </ScrollView>
+      ) : (
+        <FlatList
+          data={feed}
+          keyExtractor={(item) => item.id}
+          renderItem={renderFeedItem}
+          className="flex-1 px-5"
+          contentContainerStyle={{ paddingBottom: tabBarPadding + 32 }}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+          showsVerticalScrollIndicator={false}
+          ListEmptyComponent={
             <EmptyState
               icon="newspaper-outline"
               title="No activity yet"
@@ -593,11 +606,8 @@ export default function SocialScreen() {
               actionLabel="Find friends"
               onAction={() => setTab("people")}
             />
-          ) : (
-            feed.map((item) => <FeedCard key={item.id} item={item} />)
-          )}
-          <View className="h-8" />
-        </ScrollView>
+          }
+        />
       )}
     </TabSafeArea>
   );
