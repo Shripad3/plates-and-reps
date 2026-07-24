@@ -1,19 +1,5 @@
 import { corsHeaders } from "./cors.ts";
 
-// Private/internal IP ranges that must not be fetched (SSRF protection)
-const PRIVATE_IP_PATTERNS = [
-  /^localhost$/i,
-  /^127\./,
-  /^10\./,
-  /^172\.(1[6-9]|2\d|3[01])\./,
-  /^192\.168\./,
-  /^169\.254\./, // link-local
-  /^::1$/,       // IPv6 loopback
-  /^fc00:/i,     // IPv6 unique local
-  /^fe80:/i,     // IPv6 link-local
-  /^0\.0\.0\.0$/,
-];
-
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB
 
 /**
@@ -47,41 +33,27 @@ export function base64Prefix(b64: string, n = 16): Uint8Array {
 }
 
 /**
- * Validates an image input. Accepts either:
- *  - `data:image/*;base64,...` — what the app actually sends. No network fetch,
- *    so no SSRF surface; size-capped and verified by magic bytes.
- *  - `https://...` — fetched server-side, so private/internal hosts are blocked.
- * Returns an error string if invalid, or null if safe.
+ * Validates an image input. ONLY accepts an inline `data:image/*;base64,...`
+ * URL — which is exactly what the app sends. Remote (`https://`) URLs are
+ * rejected: fetching one server-side is an SSRF vector that a hostname-only
+ * allowlist can't cover safely (DNS rebinding, redirects to internal hosts).
+ * Size-capped and verified by magic bytes. Returns an error string, or null.
  */
 export function validateImageUrl(url: unknown): string | null {
   if (typeof url !== "string" || !url.trim()) return "image_url is required";
 
-  if (url.startsWith("data:")) {
-    const comma = url.indexOf(",");
-    if (comma < 0 || !/^data:image\/(png|jpe?g|webp|gif);base64$/i.test(url.slice(5, comma))) {
-      return "image_url must be a base64-encoded image";
-    }
-    const b64 = url.slice(comma + 1);
-    if (!b64) return "image_url is empty";
-    if ((b64.length * 3) / 4 > MAX_IMAGE_BYTES) return "image is too large (max 10MB)";
-    if (!isImageBytes(base64Prefix(b64))) return "image_url is not a valid image";
-    return null;
+  if (!url.startsWith("data:")) {
+    return "image_url must be a base64-encoded data URL";
   }
 
-  if (!url.startsWith("https://")) return "image_url must use HTTPS or be a data URL";
-
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return "image_url is not a valid URL";
+  const comma = url.indexOf(",");
+  if (comma < 0 || !/^data:image\/(png|jpe?g|webp|gif);base64$/i.test(url.slice(5, comma))) {
+    return "image_url must be a base64-encoded image";
   }
-
-  const hostname = parsed.hostname.toLowerCase();
-  for (const pattern of PRIVATE_IP_PATTERNS) {
-    if (pattern.test(hostname)) return "image_url points to a disallowed address";
-  }
-
+  const b64 = url.slice(comma + 1);
+  if (!b64) return "image_url is empty";
+  if ((b64.length * 3) / 4 > MAX_IMAGE_BYTES) return "image is too large (max 10MB)";
+  if (!isImageBytes(base64Prefix(b64))) return "image_url is not a valid image";
   return null;
 }
 

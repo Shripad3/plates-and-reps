@@ -97,6 +97,7 @@ function sanitizePostgrestFilter(value: string): string {
  */
 function wholeFoodScore(food: FoodRow): number {
   if (food.source === "usda" || food.is_verified) return 2;
+  if (food.source === "user") return 0; // unverified user-submitted → never outrank real data
   if (!food.brand?.trim()) return 1;
   return 0;
 }
@@ -256,14 +257,25 @@ async function fetchProductByBarcode(barcode: string): Promise<OpenFoodFactsProd
   return data?.product ? ({ ...data.product, code: barcode } as OpenFoodFactsProduct) : null;
 }
 
-async function queryLocalFoods(supabase: ReturnType<typeof createClient>, query: string, limit = 25): Promise<FoodRow[]> {
+async function queryLocalFoods(
+  supabase: ReturnType<typeof createClient>,
+  query: string,
+  userId: string,
+  limit = 25
+): Promise<FoodRow[]> {
   // Never interpolate raw input into a PostgREST filter (runs as service-role).
   const safe = sanitizePostgrestFilter(query);
   if (!safe) return [];
   const { data, error } = await supabase
     .from("foods")
     .select("*")
+    // Search-term match…
     .or(`name.ilike.%${safe}%,brand.ilike.%${safe}%`)
+    // …AND exclude OTHER users' unverified, user-submitted foods, so one user
+    // can't poison everyone's catalog with junk names or wrong macros. The
+    // caller still sees their own custom foods (created_by = self). userId is
+    // the authed uuid, not user input, so it's safe to interpolate.
+    .or(`source.neq.user,is_verified.is.true,created_by.eq.${userId}`)
     .limit(90);
   if (error) throw error;
   return rankAndDedupeFoods((data ?? []) as FoodRow[], query, limit);
@@ -365,7 +377,7 @@ Deno.serve(async (req: Request) => {
     // full of branded products would keep the local count high and suppress the
     // generic whole food we specifically want ranked first.
     const [local, usdaResolved] = await Promise.all([
-      queryLocalFoods(service, query, limit),
+      queryLocalFoods(service, query, authData.user.id, limit),
       searchUsdaFoods(query, 8).catch(() => [] as ResolvedFood[]),
     ]);
     const usda = usdaToFoodRows(usdaResolved);
@@ -386,7 +398,7 @@ Deno.serve(async (req: Request) => {
           console.error("search upsert failed", upsertError.message);
           pool = [...usda, ...local, ...toFoodRows(inserts)];
         } else {
-          const refreshed = await queryLocalFoods(service, query, limit);
+          const refreshed = await queryLocalFoods(service, query, authData.user.id, limit);
           // If the DB refresh comes back empty (edge case), still show externals.
           pool = refreshed.length > 0
             ? [...usda, ...refreshed]

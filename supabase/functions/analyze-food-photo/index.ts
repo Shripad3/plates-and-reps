@@ -1,13 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { corsHeaders } from "../_shared/cors.ts";
 import { assertPhotoAnalysisAllowed } from "../_shared/usageLimits.ts";
-import {
-  validateImageUrl,
-  respond400,
-  respond500,
-  isImageBytes,
-  MAX_IMAGE_BYTES,
-} from "../_shared/validation.ts";
+import { validateImageUrl, respond400, respond500 } from "../_shared/validation.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
@@ -26,17 +20,6 @@ interface FoodItem {
   protein_g: number;
   carbs_g: number;
   fat_g: number;
-}
-
-/** Convert ArrayBuffer to base64 safely for large files */
-function toBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  const chunkSize = 8192;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunkSize, bytes.length)));
-  }
-  return btoa(binary);
 }
 
 Deno.serve(async (req: Request) => {
@@ -82,26 +65,9 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    let dataUrl: string;
-    if ((image_url as string).startsWith("data:")) {
-      // The app sends the photo inline — already validated (size + magic bytes).
-      // No fetch, so there is no SSRF surface on this path.
-      dataUrl = image_url as string;
-    } else {
-      // Remote https URL: fetch, then size- and content-check before use.
-      const imgRes = await fetch(image_url as string);
-      if (!imgRes.ok) throw new Error("Failed to fetch image");
-      const imgBuffer = await imgRes.arrayBuffer();
-      if (imgBuffer.byteLength > MAX_IMAGE_BYTES) {
-        return respond400("image is too large (max 10MB)");
-      }
-      if (!isImageBytes(new Uint8Array(imgBuffer.slice(0, 16)))) {
-        return respond400("image_url is not a valid image");
-      }
-      const base64Data = toBase64(imgBuffer);
-      const mimeType = imgRes.headers.get("content-type")?.split(";")[0] ?? "image/jpeg";
-      dataUrl = `data:${mimeType};base64,${base64Data}`;
-    }
+    // Only inline data: URLs are accepted (validateImageUrl enforces this), so
+    // the server never fetches a remote URL — there is no SSRF surface.
+    const dataUrl = image_url as string;
 
     const response = await fetch(GROQ_URL, {
       method: "POST",
