@@ -10,6 +10,8 @@ export interface ActiveSet {
   rpe: number | null;
   is_warmup: boolean;
   completed: boolean;
+  /** true once the completed set is confirmed persisted server-side. */
+  synced: boolean;
 }
 
 let setIdCounter = 0;
@@ -35,6 +37,7 @@ interface WorkoutStoreState {
   addExercise: (exercise: Exercise) => boolean;
   removeExercise: (exerciseIndex: number) => void;
   completeSet: (exerciseIndex: number, setIndex: number, data: Partial<ActiveSet>) => void;
+  setSetSynced: (exerciseIndex: number, setIndex: number, synced: boolean) => void;
   updateSet: (exerciseIndex: number, setIndex: number, data: Partial<ActiveSet>) => void;
   addSet: (exerciseIndex: number) => void;
   removeSet: (exerciseIndex: number, setIndex: number) => void;
@@ -73,6 +76,7 @@ export const useWorkoutStore = create<WorkoutStoreState>((set, get) => ({
           rpe: null,
           is_warmup: false,
           completed: false,
+          synced: false,
         },
       ],
     };
@@ -91,9 +95,24 @@ export const useWorkoutStore = create<WorkoutStoreState>((set, get) => ({
       const exercises = [...state.activeExercises];
       exercises[exerciseIndex] = {
         ...exercises[exerciseIndex],
+        // Newly completed → not yet confirmed on the server; synced flips true
+        // only once the set-log network call succeeds (or at Finish reconcile).
         sets: exercises[exerciseIndex].sets.map((s, i) =>
-          i === setIndex ? { ...s, ...data, completed: true } : s
+          i === setIndex ? { ...s, ...data, completed: true, synced: false } : s
         ),
+      };
+      return { activeExercises: exercises };
+    });
+  },
+
+  setSetSynced: (exerciseIndex, setIndex, synced) => {
+    set((state) => {
+      const exercises = [...state.activeExercises];
+      const block = exercises[exerciseIndex];
+      if (!block) return {};
+      exercises[exerciseIndex] = {
+        ...block,
+        sets: block.sets.map((s, i) => (i === setIndex ? { ...s, synced } : s)),
       };
       return { activeExercises: exercises };
     });
@@ -129,6 +148,7 @@ export const useWorkoutStore = create<WorkoutStoreState>((set, get) => ({
             id: makeSetId(),
             setNumber: block.sets.length + 1,
             completed: false,
+            synced: false,
           },
         ],
       };

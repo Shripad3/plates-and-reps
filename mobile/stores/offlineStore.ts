@@ -12,6 +12,11 @@ interface PendingWorkoutSession extends Omit<WorkoutSession, "id" | "user_id"> {
   local_id: string;
   pending_sets: Omit<WorkoutSet, "id" | "session_id">[];
   share_to_feed?: boolean;
+  // Sync progress, so a retry after a partial failure resumes instead of
+  // re-creating a duplicate session / feed post.
+  server_session_id?: string; // set once the session row is created
+  sets_logged?: number;       // how many pending_sets have been persisted
+  feed_published?: boolean;   // whether the feed item was already posted
 }
 
 interface OfflineState {
@@ -29,6 +34,10 @@ interface OfflineState {
   ) => void;
   clearPendingNutritionLog: (localId: string) => void;
   clearPendingWorkoutSession: (localId: string) => void;
+  updatePendingWorkoutSession: (
+    localId: string,
+    patch: Partial<PendingWorkoutSession>
+  ) => void;
   clearPendingQueue: () => void;
   setIsSyncing: (value: boolean) => void;
 }
@@ -73,6 +82,13 @@ export const useOfflineStore = create<OfflineState>()(
       clearPendingWorkoutSession: (localId) =>
         set((state) => ({
           pendingWorkoutSessions: state.pendingWorkoutSessions.filter((s) => s.local_id !== localId),
+        })),
+
+      updatePendingWorkoutSession: (localId, patch) =>
+        set((state) => ({
+          pendingWorkoutSessions: state.pendingWorkoutSessions.map((s) =>
+            s.local_id === localId ? { ...s, ...patch } : s
+          ),
         })),
 
       clearPendingQueue: () =>
