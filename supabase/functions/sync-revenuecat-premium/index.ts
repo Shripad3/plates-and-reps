@@ -1,36 +1,12 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { corsHeaders } from "../_shared/cors.ts";
 import { respond500 } from "../_shared/validation.ts";
+import { fetchRevenueCatPremium } from "../_shared/revenuecat.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const REVENUECAT_SECRET_KEY = Deno.env.get("REVENUECAT_SECRET_KEY") ?? "";
-const PREMIUM_ENTITLEMENT = "premium";
-
-interface RevenueCatSubscriberResponse {
-  subscriber?: {
-    entitlements?: Record<
-      string,
-      {
-        expires_date?: string | null;
-        grace_period_expires_date?: string | null;
-      }
-    >;
-  };
-}
-
-function isEntitlementActive(
-  expiresDate?: string | null,
-  gracePeriodExpiresDate?: string | null
-): boolean {
-  const now = Date.now();
-  if (gracePeriodExpiresDate && new Date(gracePeriodExpiresDate).getTime() > now) {
-    return true;
-  }
-  if (!expiresDate) return true;
-  return new Date(expiresDate).getTime() > now;
-}
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
@@ -77,27 +53,7 @@ Deno.serve(async (req: Request) => {
   const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
   try {
-    const rcRes = await fetch(
-      `https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(user.id)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${REVENUECAT_SECRET_KEY}`,
-          "Content-Type": "application/json",
-        },
-      }
-    );
-
-    if (!rcRes.ok) {
-      const body = await rcRes.text();
-      throw new Error(`RevenueCat API ${rcRes.status}: ${body}`);
-    }
-
-    const rcData = (await rcRes.json()) as RevenueCatSubscriberResponse;
-    const entitlement = rcData.subscriber?.entitlements?.[PREMIUM_ENTITLEMENT];
-    const isPremium =
-      !!entitlement &&
-      isEntitlementActive(entitlement.expires_date, entitlement.grace_period_expires_date);
-    const premiumUntil = entitlement?.expires_date ?? null;
+    const { isPremium, premiumUntil } = await fetchRevenueCatPremium(user.id);
 
     const { error } = await admin.rpc("set_user_premium", {
       p_user_id: user.id,

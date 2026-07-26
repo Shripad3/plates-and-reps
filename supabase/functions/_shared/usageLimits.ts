@@ -69,6 +69,10 @@ async function assertFeatureAllowed(
   const premium = await isPremiumUser(supabase, userId);
   const limit = premium ? premiumLimit : freeLimit;
 
+  const overLimitMessage = premium
+    ? `Daily safety limit reached (${limit}/day). This is unusually high usage — please try again tomorrow, or contact support if you need it raised.`
+    : upgradeMessage;
+
   const { data: allowed, error } = await supabase.rpc("consume_ai_usage", {
     p_user_id: userId,
     p_feature: feature,
@@ -76,17 +80,23 @@ async function assertFeatureAllowed(
   });
 
   if (error) {
-    // Fail-open on infra error so a transient DB hiccup doesn't hard-block the
-    // feature, but surface it in logs.
+    // The atomic RPC failed. Fail SAFE, not open: still enforce the cap with a
+    // best-effort direct count so an RPC outage can't uncap Groq spend — we lose
+    // only the concurrent-request atomicity for the (rare) error window. If the
+    // count also fails, deny (fail-closed) rather than allow unbounded cost.
     console.error("consume_ai_usage error:", error.message ?? error);
-    return null;
+    try {
+      const used = await countAiUsageToday(supabase, userId, feature);
+      if (used >= limit) return overLimitMessage;
+      await recordAiUsage(supabase, userId, feature);
+      return null;
+    } catch (fallbackErr) {
+      console.error("consume_ai_usage fallback failed:", fallbackErr);
+      return overLimitMessage;
+    }
   }
 
-  if (allowed === false) {
-    return premium
-      ? `Daily safety limit reached (${limit}/day). This is unusually high usage — please try again tomorrow, or contact support if you need it raised.`
-      : upgradeMessage;
-  }
+  if (allowed === false) return overLimitMessage;
   return null;
 }
 

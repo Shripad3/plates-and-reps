@@ -147,18 +147,37 @@ Deno.serve(async (req: Request) => {
       (!profile.premium_until || new Date(profile.premium_until).getTime() > Date.now());
     const monthlyLimit = isPremium ? ANALYSIS_CONFIG.PREMIUM_MONTHLY_SAFETY : ANALYSIS_CONFIG.FREE_MONTHLY_LIMIT;
 
-    const { data: allowed, error: capError } = await admin.rpc("consume_ai_usage_monthly", {
-      p_user_id: user.id,
-      p_feature: "workout_analysis",
-      p_limit: monthlyLimit,
-    });
-    if (!capError && allowed === false) {
-      return json(
+    const limitResponse = () =>
+      json(
         isPremium
           ? { code: "RATE_LIMITED", error: "Monthly analysis limit reached. Try again next month." }
           : { code: "LIMIT_REACHED", error: `You've used all ${ANALYSIS_CONFIG.FREE_MONTHLY_LIMIT} free analyses this month. Upgrade for unlimited reviews.` },
         isPremium ? 429 : 402,
       );
+
+    const { data: allowed, error: capError } = await admin.rpc("consume_ai_usage_monthly", {
+      p_user_id: user.id,
+      p_feature: "workout_analysis",
+      p_limit: monthlyLimit,
+    });
+    if (capError) {
+      // Fail SAFE, not open: the atomic RPC failed, so enforce the monthly cap
+      // with a best-effort count. An RPC outage must not uncap analysis spend;
+      // if the count also fails, deny (fail-closed).
+      console.error("[analyze-workout] consume_ai_usage_monthly error:", capError.message ?? capError);
+      const monthStart = new Date();
+      monthStart.setUTCDate(1);
+      monthStart.setUTCHours(0, 0, 0, 0);
+      const { count, error: countErr } = await admin
+        .from("ai_usage_events")
+        .select("*", { count: "exact", head: true })
+        .eq("user_id", user.id)
+        .eq("feature", "workout_analysis")
+        .gte("created_at", monthStart.toISOString());
+      if (countErr || (count ?? 0) >= monthlyLimit) return limitResponse();
+      await admin.from("ai_usage_events").insert({ user_id: user.id, feature: "workout_analysis" });
+    } else if (allowed === false) {
+      return limitResponse();
     }
 
     // Exercise metadata (muscle groups etc.)

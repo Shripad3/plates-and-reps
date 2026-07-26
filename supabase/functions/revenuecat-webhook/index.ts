@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { corsHeaders } from "../_shared/cors.ts";
 import { respond500 } from "../_shared/validation.ts";
+import { fetchRevenueCatPremium } from "../_shared/revenuecat.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -10,8 +11,17 @@ interface RevenueCatEvent {
   event?: {
     type?: string;
     app_user_id?: string;
-    expiration_at_ms?: number | null;
   };
+}
+
+/** Length-safe, constant-time string compare (no early-exit timing signal). */
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < a.length; i++) {
+    mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return mismatch === 0;
 }
 
 Deno.serve(async (req: Request) => {
@@ -25,7 +35,8 @@ Deno.serve(async (req: Request) => {
   }
 
   const auth = req.headers.get("Authorization") ?? "";
-  if (!REVENUECAT_WEBHOOK_SECRET || auth !== `Bearer ${REVENUECAT_WEBHOOK_SECRET}`) {
+  const expected = REVENUECAT_WEBHOOK_SECRET ? `Bearer ${REVENUECAT_WEBHOOK_SECRET}` : "";
+  if (!REVENUECAT_WEBHOOK_SECRET || !timingSafeEqual(auth, expected)) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), {
       status: 401,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -58,39 +69,13 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // Do NOT trust the payload's claimed entitlement. Treat the webhook as a
+    // signal only and re-fetch the authoritative status from RevenueCat's API,
+    // so a forged webhook (even one with a leaked shared secret) can't grant or
+    // revoke premium. If the lookup fails we throw → 5xx → RevenueCat retries.
+    const { isPremium, premiumUntil } = await fetchRevenueCatPremium(userId);
+
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
-    const type = event?.type ?? "";
-    const premiumEvents = new Set([
-      "INITIAL_PURCHASE",
-      "RENEWAL",
-      "UNCANCELLATION",
-      "PRODUCT_CHANGE",
-    ]);
-    const revokeEvents = new Set(["EXPIRATION"]);
-
-    let isPremium = false;
-    let premiumUntil: string | null = null;
-
-    if (premiumEvents.has(type)) {
-      isPremium = true;
-      if (event.expiration_at_ms) {
-        premiumUntil = new Date(event.expiration_at_ms).toISOString();
-      }
-    } else if (type === "CANCELLATION" || type === "BILLING_ISSUE") {
-      // User cancelled auto-renew or hit billing issue — keep access until period ends.
-      if (event.expiration_at_ms) {
-        isPremium = event.expiration_at_ms > Date.now();
-        premiumUntil = new Date(event.expiration_at_ms).toISOString();
-      }
-    } else if (revokeEvents.has(type)) {
-      isPremium = false;
-      premiumUntil = null;
-    } else {
-      return new Response(JSON.stringify({ ok: true, skipped: type }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
     const { error } = await supabase.rpc("set_user_premium", {
       p_user_id: userId,
       p_is_premium: isPremium,
